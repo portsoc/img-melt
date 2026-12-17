@@ -75,6 +75,7 @@ class Melt extends HTMLElement {
     this.pixels = new Uint32Array(this.data.buffer);
     this.topY = 0;
     this.bottomY = this.h - 1;
+    this.frame = 0;
     this.rng = (Math.random() * 0xffffffff) | 1;
 
     const ignore = this.parseIgnore(this.getAttribute('ignore'));
@@ -167,6 +168,7 @@ class Melt extends HTMLElement {
     const data = this.data;
     const pixels = this.pixels;
     const collapsible = this.collapsible;
+    const frame = this.frame++;
     let rng = this.rng;
 
     let moved = 0;
@@ -183,7 +185,14 @@ class Melt extends HTMLElement {
       const prevMoved = moved;
       let rowHasPixels = false;
 
-      for (let x = w - 1; x >= 0; x--) {
+      // Alternate horizontal scan direction per row & frame when jiggling
+      // so neither left nor right diagonal moves get priority on empty cells.
+      const ltr = doJiggle && ((y + frame) & 1) === 0;
+      const startX = ltr ? 0 : w - 1;
+      const endX = ltr ? w : -1;
+      const stepX = ltr ? 1 : -1;
+
+      for (let x = startX; x !== endX; x += stepX) {
         const above = rowAbove + x;
         const aboveByte = above << 2;
         const alphaA = data[aboveByte + 3];
