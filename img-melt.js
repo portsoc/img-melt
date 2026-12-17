@@ -3,6 +3,15 @@ class Melt extends HTMLElement {
     this.totalMoved = 0;
     this.doJiggle = this.hasAttribute('jiggle');
     this.blend = this.hasAttribute('blend');
+    if (this.hasAttribute('mix')) {
+      const mixAttr = this.getAttribute('mix').trim().toUpperCase();
+      const valid = mixAttr === '' || /^[VH]+$/.test(mixAttr);
+      this.mixV = valid && (mixAttr === '' || mixAttr.includes('V'));
+      this.mixH = valid && (mixAttr === '' || mixAttr.includes('H'));
+    } else {
+      this.mixV = false;
+      this.mixH = false;
+    }
     this.src = this.getAttribute('src') || false;
     this.await = this.getAttribute('await') || false;
 
@@ -161,9 +170,33 @@ class Melt extends HTMLElement {
   }
 
 
+  /*
+   * gently mix RGB channels of two neighbouring pixels 1 unit closer per step
+   * when |diff| >= 2, conserving total colour sum and avoiding +/-1 oscillation
+   */
+  mixPixels(data, a, b) {
+    let changed = false;
+    let d = data[a] - data[b];
+    if (d >= 2) { data[a]--; data[b]++; changed = true; }
+    else if (d <= -2) { data[a]++; data[b]--; changed = true; }
+
+    d = data[a + 1] - data[b + 1];
+    if (d >= 2) { data[a + 1]--; data[b + 1]++; changed = true; }
+    else if (d <= -2) { data[a + 1]++; data[b + 1]--; changed = true; }
+
+    d = data[a + 2] - data[b + 2];
+    if (d >= 2) { data[a + 2]--; data[b + 2]++; changed = true; }
+    else if (d <= -2) { data[a + 2]++; data[b + 2]--; changed = true; }
+
+    return changed;
+  }
+
+
   step() {
     const w = this.w;
     const blend = this.blend;
+    const mixV = this.mixV;
+    const mixH = this.mixH;
     const doJiggle = this.doJiggle;
     const data = this.data;
     const pixels = this.pixels;
@@ -172,8 +205,9 @@ class Melt extends HTMLElement {
     let rng = this.rng;
 
     let moved = 0;
-    let minY = this.h;
-    let maxY = -1;
+    let mixed = 0;
+    let dirtyTop = this.h;
+    let dirtyBottom = -1;
     let firstNonEmptyY = this.bottomY;
 
     // loop from the bottom to the top
@@ -183,11 +217,13 @@ class Melt extends HTMLElement {
       const rowAbove = y * w;
       const rowBelow = rowAbove + w;
       const prevMoved = moved;
+      const prevMixed = mixed;
       let rowHasPixels = false;
+      let vertMixed = false;
 
-      // Alternate horizontal scan direction per row & frame when jiggling
-      // so neither left nor right diagonal moves get priority on empty cells.
-      const ltr = doJiggle && ((y + frame) & 1) === 0;
+      // Alternate horizontal scan direction per row & frame when jiggling or
+      // horizontally mixing so neither direction gets priority.
+      const ltr = (doJiggle || mixH) && ((y + frame) & 1) === 0;
       const startX = ltr ? 0 : w - 1;
       const endX = ltr ? w : -1;
       const stepX = ltr ? 1 : -1;
@@ -226,13 +262,62 @@ class Melt extends HTMLElement {
           moved++;
         } else if (blend && alphaB < 255) {
           if (this.mergePixels(data, aboveByte, belowByte)) moved++;
+        } else if (mixV) {
+          if (this.mixPixels(data, aboveByte, belowByte)) {
+            mixed++;
+            vertMixed = true;
+          }
+        }
+
+        if (mixH && data[aboveByte + 3] > 0) {
+          const nx = x + stepX;
+          if (nx >= 0 && nx < w) {
+            const neigh = rowAbove + nx;
+            const neighByte = neigh << 2;
+            if (data[neighByte + 3] > 0 && !(collapsible && collapsible[neigh])) {
+              if (this.mixPixels(data, aboveByte, neighByte)) mixed++;
+            }
+          }
         }
       }
 
       if (rowHasPixels) firstNonEmptyY = y;
-      if (moved > prevMoved) {
-        if (maxY === -1) maxY = y;
-        minY = y;
+      if (moved > prevMoved || vertMixed) {
+        if (y < dirtyTop) dirtyTop = y;
+        if (y + 1 > dirtyBottom) dirtyBottom = y + 1;
+      } else if (mixed > prevMixed) {
+        if (y < dirtyTop) dirtyTop = y;
+        if (y > dirtyBottom) dirtyBottom = y;
+      }
+    }
+
+    // Horizontal mix on the bottom row as well
+    if (mixH && this.bottomY === this.h - 1) {
+      const y = this.h - 1;
+      const row = y * w;
+      const ltr = ((y + frame) & 1) === 0;
+      const startX = ltr ? 0 : w - 1;
+      const endX = ltr ? w : -1;
+      const stepX = ltr ? 1 : -1;
+      const prevMixed = mixed;
+
+      for (let x = startX; x !== endX; x += stepX) {
+        const nx = x + stepX;
+        if (nx < 0 || nx >= w) continue;
+        const p1 = row + x;
+        const p2 = row + nx;
+        const b1 = p1 << 2;
+        const b2 = p2 << 2;
+        if (
+          data[b1 + 3] > 0 && data[b2 + 3] > 0 &&
+          !(collapsible && (collapsible[p1] || collapsible[p2]))
+        ) {
+          if (this.mixPixels(data, b1, b2)) mixed++;
+        }
+      }
+      if (mixed > prevMixed) {
+        if (y < dirtyTop) dirtyTop = y;
+        if (y > dirtyBottom) dirtyBottom = y;
       }
     }
 
@@ -240,21 +325,26 @@ class Melt extends HTMLElement {
     this.topY = firstNonEmptyY;
 
     // shrink bottomY past any rows that are now 100% opaque and non-collapsible
-    while (this.bottomY > this.topY) {
-      const rowPx = this.bottomY * w;
-      let full = true;
-      for (let x = 0; x < w; x++) {
-        if (data[((rowPx + x) << 2) + 3] !== 255 || (collapsible && collapsible[rowPx + x])) {
-          full = false;
-          break;
+    // (skip when mixing so settled bottom rows keep blending until gravity settles)
+    if (!mixV && !mixH) {
+      while (this.bottomY > this.topY) {
+        const rowPx = this.bottomY * w;
+        let full = true;
+        for (let x = 0; x < w; x++) {
+          if (data[((rowPx + x) << 2) + 3] !== 255 || (collapsible && collapsible[rowPx + x])) {
+            full = false;
+            break;
+          }
         }
+        if (!full) break;
+        this.bottomY--;
       }
-      if (!full) break;
-      this.bottomY--;
     }
 
+    if (dirtyBottom >= dirtyTop) {
+      this.ctx.putImageData(this.img, 0, 0, 0, dirtyTop, w, dirtyBottom - dirtyTop + 1);
+    }
     if (moved > 0) {
-      this.ctx.putImageData(this.img, 0, 0, 0, minY, w, maxY - minY + 2);
       this.totalMoved += moved;
       requestAnimationFrame(this.stepBound);
     }
