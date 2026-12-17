@@ -40,6 +40,35 @@ class Melt extends HTMLElement {
     }
   }
 
+  parseIgnore(attr) {
+    if (!attr) return null;
+    const trimmed = attr.trim();
+    if (!trimmed) return null;
+
+    let colorStr = trimmed;
+    let tol = 0;
+    const match = trimmed.match(/^(.*[^\s,])[,\s]+(\d+(?:\.\d+)?)$/);
+    if (match) {
+      colorStr = match[1];
+      tol = Math.min(255, Number(match[2]));
+    }
+
+    const c = document.createElement('canvas');
+    c.width = 1;
+    c.height = 1;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#010203';
+    ctx.fillStyle = colorStr;
+    if (ctx.fillStyle === '#010203') {
+      ctx.fillStyle = '#040506';
+      ctx.fillStyle = colorStr;
+      if (ctx.fillStyle === '#040506') return null;
+    }
+    ctx.fillRect(0, 0, 1, 1);
+    const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+    return { r, g, b, tol };
+  }
+
   initPixels() {
     this.img = this.ctx.getImageData(0, 0, this.w, this.h);
     this.data = this.img.data;
@@ -47,6 +76,30 @@ class Melt extends HTMLElement {
     this.topY = 0;
     this.bottomY = this.h - 1;
     this.rng = (Math.random() * 0xffffffff) | 1;
+
+    const ignore = this.parseIgnore(this.getAttribute('ignore'));
+    if (ignore) {
+      const { r: ir, g: ig, b: ib, tol } = ignore;
+      const data = this.data;
+      const len = this.w * this.h;
+      const collapsible = new Uint8Array(len);
+      let count = 0;
+      for (let i = 0; i < len; i++) {
+        const b = i << 2;
+        if (data[b + 3] === 0) continue;
+        if (
+          Math.abs(data[b] - ir) <= tol &&
+          Math.abs(data[b + 1] - ig) <= tol &&
+          Math.abs(data[b + 2] - ib) <= tol
+        ) {
+          collapsible[i] = 1;
+          count++;
+        }
+      }
+      this.collapsible = count > 0 ? collapsible : null;
+    } else {
+      this.collapsible = null;
+    }
   }
 
   drawBalls() {
@@ -113,6 +166,7 @@ class Melt extends HTMLElement {
     const doJiggle = this.doJiggle;
     const data = this.data;
     const pixels = this.pixels;
+    const collapsible = this.collapsible;
     let rng = this.rng;
 
     let moved = 0;
@@ -133,7 +187,7 @@ class Melt extends HTMLElement {
         const above = rowAbove + x;
         const aboveByte = above << 2;
         const alphaA = data[aboveByte + 3];
-        if (alphaA === 0) continue;
+        if (alphaA === 0 || (collapsible && collapsible[above])) continue;
 
         rowHasPixels = true;
 
@@ -156,6 +210,11 @@ class Melt extends HTMLElement {
           pixels[below] = pixels[above];
           pixels[above] = tmp;
           moved++;
+        } else if (collapsible && collapsible[below]) {
+          pixels[below] = pixels[above];
+          pixels[above] = 0;
+          collapsible[below] = 0;
+          moved++;
         } else if (blend && alphaB < 255) {
           if (this.mergePixels(data, aboveByte, belowByte)) moved++;
         }
@@ -171,13 +230,12 @@ class Melt extends HTMLElement {
     this.rng = rng;
     this.topY = firstNonEmptyY;
 
-    // shrink bottomY past any rows that are now 100% opaque
+    // shrink bottomY past any rows that are now 100% opaque and non-collapsible
     while (this.bottomY > this.topY) {
-      const rowStart = this.bottomY * w * 4 + 3;
-      const rowEnd = rowStart + w * 4;
+      const rowPx = this.bottomY * w;
       let full = true;
-      for (let i = rowStart; i < rowEnd; i += 4) {
-        if (data[i] !== 255) {
+      for (let x = 0; x < w; x++) {
+        if (data[((rowPx + x) << 2) + 3] !== 255 || (collapsible && collapsible[rowPx + x])) {
           full = false;
           break;
         }
