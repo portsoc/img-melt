@@ -25,7 +25,7 @@ const logos = [
 window.addEventListener("load", () => {
   let images = "";
   for (let logo of logos) {
-     images += `<img-melt src=${logo} jiggle blend await=click cite=${0}></img-melt>`;
+     images += `<img-melt src="${logo}" jiggle blend await=click ignore="white 30" cite=${0}></img-melt>`;
   }
   window.main.insertAdjacentHTML("beforeend", images);
 });
