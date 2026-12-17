@@ -1,13 +1,12 @@
 class Melt extends HTMLElement {
   connectedCallback() {
     this.totalMoved = 0;
-    if (!this.hasAttribute('jiggle')) this.jiggle = this.noJiggle;
+    this.doJiggle = this.hasAttribute('jiggle');
     this.blend = this.hasAttribute('blend');
     this.src = this.getAttribute('src') || false;
     this.await = this.getAttribute('await') || false;
 
     this.stepBound = this.step.bind(this);
-    this.jiggleBound = this.jiggle.bind(this);
 
     // create shadow dom and a canvas and attach the two together
     this.canvas = document.createElement('canvas');
@@ -24,8 +23,9 @@ class Melt extends HTMLElement {
         this.ctx.drawImage(img, 0, 0, img.width, img.height);
         this.w = img.width;
         this.h = img.height;
+        this.initPixels();
         if (this.await) {
-          this.addEventListener(this.await, () => requestAnimationFrame(this.stepBound));
+          this.addEventListener(this.await, () => requestAnimationFrame(this.stepBound), { once: true });
         } else {
           requestAnimationFrame(this.stepBound);
         }
@@ -35,8 +35,18 @@ class Melt extends HTMLElement {
       this.w = Number(this.getAttribute('width')) || 300;
       this.h = Number(this.getAttribute('height')) || 300;
       this.drawBalls();
+      this.initPixels();
       requestAnimationFrame(this.stepBound);
     }
+  }
+
+  initPixels() {
+    this.img = this.ctx.getImageData(0, 0, this.w, this.h);
+    this.data = this.img.data;
+    this.pixels = new Uint32Array(this.data.buffer);
+    this.topY = 0;
+    this.bottomY = this.h - 1;
+    this.rng = (Math.random() * 0xffffffff) | 1;
   }
 
   drawBalls() {
@@ -52,18 +62,6 @@ class Melt extends HTMLElement {
         this.randomColour()
       );
     }
-  }
-
-  jiggle(x) {
-    const shiftProbability = 1 / 8;
-    const r = Math.random();
-    if (r < shiftProbability && x > 0) x -= 1;
-    if (r >= 1 - shiftProbability && x < this.w - 1) x += 1;
-    return x;
-  }
-
-  noJiggle(x) {
-    return x;
   }
 
   randomByte() {
@@ -111,37 +109,85 @@ class Melt extends HTMLElement {
 
   step() {
     const w = this.w;
-    const h = this.h;
     const blend = this.blend;
-    const jiggle = this.jiggleBound;
-    const img = this.ctx.getImageData(0, 0, w, h);
-    const data = img.data;
-    const pixels = new Uint32Array(data.buffer);
+    const doJiggle = this.doJiggle;
+    const data = this.data;
+    const pixels = this.pixels;
+    let rng = this.rng;
+
     let moved = 0;
+    let minY = this.h;
+    let maxY = -1;
+    let firstNonEmptyY = this.bottomY;
 
     // loop from the bottom to the top
     // moving the upper pixel down if it is
     // non transparent and the pixel below is transparent.
-    for (let y = h - 2; y >= 0; y--) {
+    for (let y = this.bottomY - 1; y >= this.topY; y--) {
       const rowAbove = y * w;
       const rowBelow = rowAbove + w;
+      const prevMoved = moved;
+      let rowHasPixels = false;
+
       for (let x = w - 1; x >= 0; x--) {
         const above = rowAbove + x;
-        const below = rowBelow + jiggle(x);
-        const aboveByte = above * 4;
-        const belowByte = below * 4;
-        if (data[belowByte + 3] === 0 && data[aboveByte + 3] !== 0) {
+        const aboveByte = above << 2;
+        const alphaA = data[aboveByte + 3];
+        if (alphaA === 0) continue;
+
+        rowHasPixels = true;
+
+        let bx = x;
+        if (doJiggle) {
+          rng ^= rng << 13;
+          rng ^= rng >>> 17;
+          rng ^= rng << 5;
+          const r = rng & 7;
+          if (r === 0 && x > 0) bx = x - 1;
+          else if (r === 7 && x < w - 1) bx = x + 1;
+        }
+
+        const below = rowBelow + bx;
+        const belowByte = below << 2;
+        const alphaB = data[belowByte + 3];
+
+        if (alphaB === 0) {
           const tmp = pixels[below];
           pixels[below] = pixels[above];
           pixels[above] = tmp;
           moved++;
-        } else if (blend) {
+        } else if (blend && alphaB < 255) {
           if (this.mergePixels(data, aboveByte, belowByte)) moved++;
         }
       }
+
+      if (rowHasPixels) firstNonEmptyY = y;
+      if (moved > prevMoved) {
+        if (maxY === -1) maxY = y;
+        minY = y;
+      }
     }
+
+    this.rng = rng;
+    this.topY = firstNonEmptyY;
+
+    // shrink bottomY past any rows that are now 100% opaque
+    while (this.bottomY > this.topY) {
+      const rowStart = this.bottomY * w * 4 + 3;
+      const rowEnd = rowStart + w * 4;
+      let full = true;
+      for (let i = rowStart; i < rowEnd; i += 4) {
+        if (data[i] !== 255) {
+          full = false;
+          break;
+        }
+      }
+      if (!full) break;
+      this.bottomY--;
+    }
+
     if (moved > 0) {
-      this.ctx.putImageData(img, 0, 0);
+      this.ctx.putImageData(this.img, 0, 0, 0, minY, w, maxY - minY + 2);
       this.totalMoved += moved;
       requestAnimationFrame(this.stepBound);
     }

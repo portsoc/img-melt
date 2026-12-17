@@ -27,5 +27,5 @@ window.addEventListener("load", () => {
   for (let logo of logos) {
      images += `<img-melt src=${logo} jiggle blend await=click cite=${0}></img-melt>`;
   }
-  window.main.innerHTML += images;
+  window.main.insertAdjacentHTML("beforeend", images);
 });
